@@ -48,8 +48,8 @@ impl BitStream {
             Mode::Write => {
                 let file = OpenOptions::new()
                     .create(true)
-                    .read(false)
-                    .append(true)
+                    .write(true)
+                    .truncate(true)
                     .open(file_name)
                     .unwrap();
                 Self {
@@ -100,7 +100,7 @@ impl BitStream {
             self.read_buf(bit_len)?;
         }
 
-        if self.buffer.len() != BUFFER_SIZE {
+        if self.buffer.len() != BUFFER_SIZE && self.index_buf == self.buffer.len() - 1 {
             let remain_bit = (8 - self.point_bit) + (self.buffer.len() - 1 - self.index_buf) * 8;
 
             if remain_bit < bit_len {
@@ -146,11 +146,15 @@ impl BitStream {
                         }
 
                         if copy != 0 {
-                            seq[i] |= (self.buffer[self.index_buf] & (0xff >> (8 - bit_len)))
+                            seq[i] |= (self.buffer[self.index_buf]
+                                & (0xff >> (8 - self.index_buf)))
                                 << (8 - copy);
                         }
                     } else {
-                        seq[i] = (self.buffer[self.index_buf] >> copy) & (0xff >> (8 - shift));
+                        seq[i] = (self.buffer[self.index_buf] >> copy) & (0xff >> (8 - bit_len));
+                        if shift == 8 {
+                            self.index_buf += 1;
+                        }
                     }
                 }
             }
@@ -162,7 +166,7 @@ impl BitStream {
     fn write_bit_sequence(&mut self, seq: &[u8], mut bit_len: usize) -> std::io::Result<()> {
         match self.mode {
             Mode::Read => {
-                println!("Даний бітовий потік може лише зчитувати дані з файла");
+                println!("Даний бітовий потік може лише записувати дані в файл");
             }
             Mode::Write => {
                 let mut i = 0;
@@ -191,6 +195,12 @@ impl BitStream {
                     if shift > 8 {
                         self.buffer[self.index_buf] |= seq[i] << copy;
                         self.index_buf += 1;
+
+                        if self.index_buf == BUFFER_SIZE {
+                            self.file.write_all(&self.buffer)?;
+                            self.buffer = vec![0; BUFFER_SIZE];
+                            self.index_buf = 0;
+                        }
 
                         self.buffer[self.index_buf] |=
                             (seq[i] >> (8 - copy)) & (0xff >> (8 - self.point_bit));
@@ -259,4 +269,159 @@ fn main() -> io::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_test1() -> io::Result<()> {
+        let mut a = BitStream::new("test1", Mode::Write);
+        let a1 = [0xe1, 0x03];
+        let a2 = [0xee, 0x00];
+        a.write_bit_sequence(&a1, 9).unwrap();
+        a.write_bit_sequence(&a2, 9)?;
+        a.close()?;
+
+        let mut a = File::open("test1")?;
+        let mut buf = vec![0; 6];
+
+        let b = a.read(&mut buf)?;
+        buf.truncate(b);
+        println!("{:?}", buf);
+
+        let expected = vec![0xe1, 0xdd, 0x01]; // 0b11100001, 0b11011101, 0b00000001
+        assert_eq!(buf, expected);
+        Ok(())
+    }
+    #[test]
+    fn read_test10() -> io::Result<()> {
+        let mut a = BitStream::new("test1", Mode::Read);
+        let a1 = a.read_bit_sequence(18).unwrap(); // 0b001
+        assert_eq!(a1, [0xe1, 0xdd, 0x01]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_test1() -> io::Result<()> {
+        let mut a = BitStream::new("test1", Mode::Read);
+        let a1 = a.read_bit_sequence(3).unwrap(); // 0b001
+        let a2 = a.read_bit_sequence(5).unwrap(); // 0b11100
+        let a3 = a.read_bit_sequence(4).unwrap(); // 0b1101
+        let a4 = a.read_bit_sequence(3).unwrap(); // 0b101
+        let a5 = a.read_bit_sequence(2).unwrap(); // 0b11
+
+        assert_eq!(a1, [0b001]);
+        assert_eq!(a2, [0b11100]);
+        assert_eq!(a3, [0b1101]);
+        assert_eq!(a4, [0b101]);
+        assert_eq!(a5, [0b11]);
+        Ok(())
+    }
+    #[test]
+    fn read_test11() -> io::Result<()> {
+        let mut a = BitStream::new("test1", Mode::Read);
+        let a1 = a.read_bit_sequence(11).unwrap(); // 0b001
+        let a2 = a.read_bit_sequence(7).unwrap(); // 0b11100
+        assert_eq!(a1, [0xe1, 0x05]);
+        assert_eq!(a2, [0x3b]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_test2() -> io::Result<()> {
+        let mut a = BitStream::new("test2", Mode::Read);
+        let a1 = a.read_bit_sequence(3).unwrap();
+        let a2 = a.read_bit_sequence(1).unwrap();
+        let a3 = a.read_bit_sequence(5).unwrap();
+        let a4 = a.read_bit_sequence(4).unwrap();
+        println!("{:?}", a.buffer);
+        assert_eq!(a1, [0b010]);
+        assert_eq!(a2, [0b1]);
+        assert_eq!(a3, [0b10000]);
+        assert_eq!(a4, [0b111]);
+        Ok(())
+    }
+    #[test]
+    fn write_test2() -> io::Result<()> {
+        let mut a = BitStream::new("test2", Mode::Write);
+        let a1 = [0b00001010, 0b01001111];
+        let a2 = [0b01010011, 0b00000101];
+        a.write_bit_sequence(&a1, 10).unwrap();
+        a.write_bit_sequence(&a2, 3)?;
+        a.close()?;
+
+        let mut a = File::open("test2")?;
+        let mut buf = vec![0; 6];
+
+        let b = a.read(&mut buf)?;
+        buf.truncate(b);
+        println!("{:?}", buf);
+
+        let expected = vec![0b00001010, 0b1111];
+        assert_eq!(buf, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn write_test3() -> io::Result<()> {
+        let mut a = BitStream::new("test3", Mode::Write);
+        let a1 = [0b01001011];
+        let a2 = [0b01010011];
+        a.write_bit_sequence(&a1, 5).unwrap();
+        a.write_bit_sequence(&a2, 4)?;
+        a.close()?;
+
+        let mut a = File::open("test3")?;
+        let mut buf = vec![0; 6];
+
+        let b = a.read(&mut buf)?;
+        buf.truncate(b);
+        println!("{:?}", buf);
+
+        let expected = vec![0b01101011, 0b0];
+        assert_eq!(buf, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn write_test4() -> io::Result<()> {
+        let mut a = BitStream::new("test4", Mode::Write);
+        let a1 = [0b01001011];
+        let a2 = [0b01010001];
+        let a3 = [0b0011111];
+        let a4 = [0b0101010];
+        a.write_bit_sequence(&a1, 8).unwrap();
+        a.write_bit_sequence(&a2, 7).unwrap();
+        a.write_bit_sequence(&a3, 6).unwrap();
+        a.write_bit_sequence(&a4, 8).unwrap();
+        a.close()?;
+
+        let mut a = File::open("test4")?;
+        let mut buf = vec![0; 6];
+
+        let b = a.read(&mut buf)?;
+        buf.truncate(b);
+        println!("{:?}", buf);
+
+        let expected = vec![0b01001011, 0b11010001, 0b01001111, 0b0101];
+        assert_eq!(buf, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn read_test4() -> io::Result<()> {
+        let mut a = BitStream::new("test4", Mode::Read);
+        let a1 = a.read_bit_sequence(11).unwrap();
+        let a2 = a.read_bit_sequence(9).unwrap();
+        let a3 = a.read_bit_sequence(4).unwrap();
+        let a4 = a.read_bit_sequence(3).unwrap();
+        println!("{:?}", a.buffer);
+        assert_eq!(a1, [0b01001011, 0b001]);
+        assert_eq!(a2, [0b11111010, 0b1]);
+        assert_eq!(a3, [0b0100]);
+        assert_eq!(a4, [0b101]);
+        Ok(())
+    }
 }
